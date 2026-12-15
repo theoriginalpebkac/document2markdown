@@ -61,7 +61,9 @@ turn a multi-thousand-page doc into a near-hour run for little fidelity gain.
 OCR is skipped on born-digital PDFs (`--ocr auto`), since the text layer is
 already authoritative. Output Markdown is also cleaned for LLM consumption by
 default, per format — PDF (page-number/date furniture, empty duplicate tables,
-line-wrap token splits), MHTML (single-page-app chrome), docx/web (whitespace);
+line-wrap token splits), MHTML/HTML (page chrome, duplicate tab panels and
+same-site link URLs dropped; data tables rendered as Markdown headings, bullet
+lists and pipe tables instead of raw HTML), docx/web (whitespace);
 add `--strip-line` for corpus-specific chrome. Every cleanup pass is verified
 lossless and falls back to the raw text if not, so cleaning never costs
 fidelity; use `--no-clean` for the raw extraction. No document is sent to a
@@ -307,7 +309,8 @@ reprocess generated output.
 | `--llm {gemini,claude,openai,ollama}` | off | Enable LLM fallback for hard documents. |
 | `--llm-budget USD` | — | Per-document spend cap when `--llm` is set. |
 | `--no-figures` | off | Text-only Markdown (disable all image extraction). |
-| `--no-clean` | off (cleaning **on**) | Disable the default Markdown cleanup. Cleanup is per-format and verified lossless (falls back to raw if it can't be proven): **PDF** — safe page-number/date furniture, empty duplicate tables, line-wrap token-split repair (`<a:b.ma x-c>` → `<a:b.max-c>`); **MHTML / single-file HTML** — single-page-app chrome (`data:` icon images, empty `div`/`span` scaffolding); **docx/web (pandoc)** — whitespace normalization + `--strip-line`. Use `--no-clean` for the raw, true-to-source extraction. |
+| `--no-clean` | off (cleaning **on**) | Disable the default Markdown cleanup. Cleanup is per-format and verified lossless (falls back to raw if it can't be proven): **PDF** — safe page-number/date furniture, empty duplicate tables, line-wrap token-split repair (`<a:b.ma x-c>` → `<a:b.max-c>`); **MHTML / single-file HTML** — token-friendly output: page chrome (header/nav/breadcrumbs/footer, analytics comments, expand/collapse UI text), identical tab panels collapsed to one labelled copy, same-site link URLs reduced to their text (see `--keep-site-links`), data tables rendered directly to Markdown (section rows → headings, two-column label/value tables → bullet lists, others → pipe tables; `rowspan` expanded, empty columns dropped, informative `title` text inlined), plus single-page-app chrome (`data:` icon images, empty `div`/`span` scaffolding); **docx/web (pandoc)** — whitespace normalization + `--strip-line`. Use `--no-clean` for the raw, true-to-source extraction. |
+| `--keep-site-links` | off | MHTML/HTML: keep the URLs of links that point back into the page's own site (navigation, client/detail pages, downloads). By default they are reduced to their link text to save tokens; links to other sites are always kept. |
 | `--strip-line REGEX` | — | During cleanup (any format), also remove lines that *fully* match REGEX — for document/corpus-specific header/footer chrome (company names, confidentiality notices, running titles) that can't be detected automatically. Repeatable. Still verified lossless. |
 | `--vector-diagrams` | off | Best-effort vector-diagram extraction (see caveat). |
 | `--figure-dpi N` | `150` | Render DPI for extracted PNGs. |

@@ -95,7 +95,7 @@ except ImportError:  # pragma: no cover - exercised only where PyMuPDF is absent
 # Configuration / defaults
 # --------------------------------------------------------------------------- #
 
-__version__ = "0.15.0"
+__version__ = "0.16.0"
 
 # Resolved once and cached. ``None`` when git or the repo is unavailable.
 _GIT_COMMIT_UNSET = object()
@@ -2026,10 +2026,28 @@ def extract_mhtml(path: Path) -> Tuple[str, List[Tuple[str, bytes]]]:
 
 
 def _resolve_img_src(src: str, key_to_rel: Dict[str, str]) -> Optional[str]:
-    """Match an <img> src against part keys by equality or prefix."""
+    """Match an <img> src against part keys by equality or prefix.
+
+    The key is the part's Content-Location *basename* (or Content-ID), while the
+    src is often an absolute URL — sometimes on a different host alias than the
+    Content-Location (``ssllabs.com`` vs ``www.ssllabs.com``). So the src's own
+    path basename is tried too. Empty keys never match (``"".startswith`` would
+    otherwise claim every image).
+    """
+    from urllib.parse import urlsplit
+
+    if not src:
+        return None
+    try:
+        base = urlsplit(src).path.rsplit("/", 1)[-1]
+    except ValueError:
+        base = ""
     for key, rel in key_to_rel.items():
-        if src == key or src.startswith(key) or key.startswith(src):
-            return rel
+        if not key:
+            continue
+        for cand in (src, base):
+            if cand and (cand == key or cand.startswith(key) or key.startswith(cand)):
+                return rel
     return None
 
 
@@ -2044,7 +2062,7 @@ def _rewrite_img_srcs(html: str, key_to_meta: Dict[str, Tuple[str, str]]) -> str
     """
 
     def repl(m: "re.Match") -> str:
-        sm = re.search(r'src\s*=\s*["\']?([^"\'> ]+)', m.group(0), re.I)
+        sm = re.search(r'(?<![\w-])src\s*=\s*["\']?([^"\'> ]+)', m.group(0), re.I)
         if not sm:
             return ""
         meta = _resolve_img_src(sm.group(1), key_to_meta)
@@ -2057,7 +2075,7 @@ def _rewrite_img_srcs(html: str, key_to_meta: Dict[str, Tuple[str, str]]) -> str
 
 
 _DATA_URI_IMG_RE = re.compile(
-    r"""<img\b[^>]*?\bsrc\s*=\s*["'](data:image/[^;"']+;base64,([^"']+))["'][^>]*>""",
+    r"""<img\b[^>]*?(?<![\w-])src\s*=\s*["'](data:image/[^;"']+;base64,([^"']+))["'][^>]*>""",
     re.I,
 )
 
@@ -2123,9 +2141,26 @@ def _strip_noncontent_regions(html: str) -> str:
 _HTML_COMMENT_RE = re.compile(r"<!--(.*?)-->", re.DOTALL)
 
 
+# Web-analytics boilerplate that pages wrap in comments (tag-manager start/end
+# markers, CSP hashes for the snippet). Never documentation content, so these
+# are dropped instead of unwrapped into the body text.
+_BOILERPLATE_COMMENT_RE = re.compile(
+    r"(?i)^\s*(?:end\s+)?(?:google\s+tag\s+manager|global\s+site\s+tag|gtag|"
+    r"google\s+analytics|adobe\s+analytics|tealium|segment\s+snippet)\b.{0,80}$"
+    r"|^\s*sha\s*-?\s*256\s+'sha256-[A-Za-z0-9+/=]+'\s*$",
+    re.S,
+)
+
+
 def _unwrap_html_comments(html: str) -> str:
-    """Expose ``<!-- -->`` comment content as regular markup."""
-    return _HTML_COMMENT_RE.sub(lambda m: m.group(1), html)
+    """Expose ``<!-- -->`` comment content as regular markup (analytics
+    boilerplate comments are dropped instead; see :data:`_BOILERPLATE_COMMENT_RE`)."""
+
+    def repl(m: "re.Match") -> str:
+        body = m.group(1)
+        return "" if _BOILERPLATE_COMMENT_RE.match(body) else body
+
+    return _HTML_COMMENT_RE.sub(repl, html)
 
 
 # Presentation attributes that carry no Markdown meaning. Stripping them before
@@ -2306,6 +2341,584 @@ def simplify_export_html(html: str) -> str:
         return html
 
 
+# --------------------------------------------------------------------------- #
+# Token-friendly web (MHTML / single-file HTML) conversion
+# --------------------------------------------------------------------------- #
+# Report-style web pages (scanner reports, dashboards, wiki exports) lay data out
+# in tables pandoc can't express as GFM pipe tables — colspan section rows,
+# rowspan counters, multi-line cells — so pandoc falls back to raw ``<table>``
+# HTML, and every same-site navigation link carries a long URL. For LLM grounding
+# that markup is mostly tokens with no information. Two passes reshape it:
+#
+# 1. :func:`prepare_web_html` (before image extraction / the fidelity reference):
+#    drops page chrome (header/nav/breadcrumbs/footer), UI-only text, collapses
+#    identical tab panels into one labelled copy, reduces same-site links to their
+#    text (``--keep-site-links`` keeps them), and applies small known-report
+#    fixes (SSL Labs score bars -> numbers).
+# 2. :func:`flatten_web_tables` (after :func:`simplify_export_html`): renders each
+#    data table directly to Markdown — section rows -> headings, two-column
+#    label/value tables -> bullet lists, the rest -> pipe tables, ``rowspan``
+#    expanded, all-empty columns dropped, informative ``title`` text inlined.
+#    Rendered blocks are swapped in for placeholders after pandoc
+#    (:func:`restore_web_blocks`), so pandoc never sees the tables.
+#
+# Both are gated on cleaning (``--no-clean`` keeps the raw pandoc conversion).
+
+# Element ids / class tokens that mark navigational page chrome, never content.
+_WEB_CHROME_NAMES = frozenset(
+    {
+        "header", "footer", "navigation", "nav", "navbar", "breadcrumb",
+        "breadcrumbs", "sidebar", "promo-banner", "cookie-banner", "copyright",
+        "skip-link", "skiplink",
+    }
+)
+# ``template`` is deliberately absent: saved pages keep rendered content in
+# declarative shadow-DOM ``<template shadowmode>`` elements.
+_WEB_CHROME_TAGS = ["script", "style", "noscript", "nav", "header", "footer", "aside"]
+# Safety net for the id/class chrome heuristic: if it would remove more than this
+# share of the page's words (e.g. a site that wraps the whole article in
+# ``id="header"``), it is assumed to have misfired and is skipped. The fidelity
+# reference is taken after the pre-pass, so it can't catch this itself.
+_WEB_PREP_MAX_LOSS = 0.5
+# Text of interactive-only elements (expand/collapse toggles).
+_WEB_UI_TEXT_RE = re.compile(
+    r"(?i)^(?:click\s+here\s+to\s+(?:expand|collapse)|show\s+(?:more|less)|"
+    r"expand\s+all|collapse\s+all|(?:show|hide)\s+details)$"
+)
+# A table cell label longer than this makes a 2-column table a data table rather
+# than a label/value list.
+_WEB_KV_LABEL_MAX = 60
+# A full-width table row at most this long (and not a sentence) is a heading.
+_WEB_HEADING_MAX = 100
+_WEB_BLOCK_TOKEN = "DOC2MDWEBBLOCK%04dX"
+_WEB_BLOCK_RE = re.compile(
+    r"^([ \t>]*(?:(?:[-*+]|\d+[.)])[ \t]+)?)(DOC2MDWEBBLOCK\d{4}X)[ \t]*$", re.M
+)
+
+
+def _host_key(host: str) -> str:
+    host = (host or "").lower().strip().rstrip(".")
+    host = host.split("@")[-1].split(":")[0]
+    return host[4:] if host.startswith("www.") else host
+
+
+def mhtml_base_url(path: Path) -> Optional[str]:
+    """The page URL an MHTML snapshot was saved from (``Snapshot-Content-Location``
+    or the HTML part's ``Content-Location``), or ``None``."""
+    import email
+
+    try:
+        msg = email.message_from_bytes(path.read_bytes())
+    except Exception:
+        return None
+    loc = msg.get("Snapshot-Content-Location")
+    if loc:
+        return loc.strip()
+    for part in msg.walk():
+        if part.get_content_type() == "text/html" and part.get("Content-Location"):
+            return part.get("Content-Location").strip()
+    return None
+
+
+def html_base_url(html: str) -> Optional[str]:
+    """Best-effort page URL of a saved HTML file: ``<base href>``, canonical link,
+    ``og:url``, or a browser "saved from url" comment."""
+    for pat in (
+        r"""<base\b[^>]*\bhref\s*=\s*["']([^"']+)""",
+        r"""<link\b[^>]*\brel\s*=\s*["']canonical["'][^>]*\bhref\s*=\s*["']([^"']+)""",
+        r"""<meta\b[^>]*\bproperty\s*=\s*["']og:url["'][^>]*\bcontent\s*=\s*["']([^"']+)""",
+        r"saved from url=\(\d+\)(\S+)",
+    ):
+        m = re.search(pat, html[:200000], re.I)
+        if m and m.group(1).lower().startswith(("http://", "https://")):
+            return m.group(1)
+    return None
+
+
+def _is_site_link(href: str, site_host: Optional[str]) -> bool:
+    """True for links that point back into the page's own site (or nowhere
+    useful): relative/anchor/``javascript:`` hrefs, and absolute URLs on the same
+    host as the page (``www.`` ignored)."""
+    from urllib.parse import urlsplit
+
+    href = (href or "").strip()
+    if not href or href.startswith("#") or href.lower().startswith("javascript:"):
+        return True
+    try:
+        parts = urlsplit(href)
+    except ValueError:
+        return False
+    if parts.scheme in ("mailto", "tel", "data"):
+        return False
+    if not parts.netloc:
+        return not parts.scheme  # relative -> dead in a saved file
+    return bool(site_host) and _host_key(parts.netloc) == _host_key(site_host)
+
+
+def _ssllabs_profile(soup, stats: Dict[str, int]) -> None:
+    """Qualys SSL Labs server-test reports: the summary scores exist only as CSS
+    bar widths (``category_width_NNN`` on a 300px = 100 scale), and the page
+    carries a warning about the *viewer's* browser that an LLM could misread as a
+    finding about the tested server."""
+    if soup.select_one(".chartBody") is None or soup.find(class_="reportTitle") is None:
+        return
+    for row in soup.select(".chartRow"):
+        label = row.select_one(".chartLabel")
+        bar = row.find(class_=re.compile(r"^category_width_\d+$"))
+        if label is None or bar is None:
+            continue
+        width = next(
+            int(c.rsplit("_", 1)[1]) for c in bar["class"] if re.match(r"category_width_\d+$", c)
+        )
+        label.string = "%s: %d" % (label.get_text(" ", strip=True), round(width / 3))
+        bar.decompose()
+        stats["scores_annotated"] = stats.get("scores_annotated", 0) + 1
+    for el in soup.select(".chartScale"):
+        el.decompose()  # the 0 20 40 60 80 100 axis labels
+    for el in soup.select("#appleTestDiv"):
+        el.decompose()
+        stats["chrome_regions_removed"] = stats.get("chrome_regions_removed", 0) + 1
+
+
+def _norm_markup(el) -> str:
+    """Panel markup for identity comparison, ignoring link targets (tabs often
+    differ only in a per-tab download/detail URL)."""
+    html = re.sub(r"""\s(?:href|id)\s*=\s*("[^"]*"|'[^']*')""", "", el.decode_contents())
+    return re.sub(r"\s+", " ", html).strip()
+
+
+def _collapse_tab_panels(soup, stats: Dict[str, int]) -> None:
+    """Tabbed widgets save every panel; the tab labels live on the buttons. Label
+    the panels and, when they are identical, keep one copy listing every tab."""
+    seen = set()
+    for btn in soup.find_all("button"):
+        group = btn.parent
+        if group is None or id(group) in seen:
+            continue
+        tabs = []
+        for b in group.find_all("button"):
+            bid = b.get("id")
+            panel = soup.find(id="%scontent" % bid) if bid else None
+            if panel is None:
+                panel = soup.find(id="%s-content" % bid) if bid else None
+            if panel is None:
+                continue
+            text = b.get_text(" ", strip=True)
+            title = (b.get("title") or "").strip()
+            label = "%s (%s)" % (text, title) if title and title.lower() not in text.lower() else text
+            tabs.append((label, panel))
+        if len(tabs) < 2:
+            continue
+        seen.add(id(group))
+        stats["tab_groups"] = stats.get("tab_groups", 0) + 1
+        is_tbody = all(p.name == "tbody" for _, p in tabs)
+
+        def label_node(text):
+            if is_tbody:
+                cols = max(
+                    (sum(_span(c, "colspan") for c in tr.find_all(["td", "th"], recursive=False))
+                     for tr in tabs[0][1].find_all("tr")),
+                    default=1,
+                )
+                return BeautifulSoup(
+                    '<tr><th colspan="%d">%s</th></tr>' % (max(cols, 1), _html_escape(text)),
+                    "html.parser",
+                )
+            return BeautifulSoup("<p><strong>%s</strong></p>" % _html_escape(text), "html.parser")
+
+        if len({_norm_markup(p) for _, p in tabs}) == 1:
+            keep = tabs[0][1]
+            keep.insert(0, label_node(", ".join(lbl for lbl, _ in tabs)))
+            for _, p in tabs[1:]:
+                p.decompose()
+            stats["tab_panels_deduped"] = stats.get("tab_panels_deduped", 0) + len(tabs) - 1
+        else:
+            for lbl, p in tabs:
+                p.insert(0, label_node(lbl))
+        # The button strip is now redundant (labels moved onto the panels). Drop
+        # its whole row when the strip is the only thing in it.
+        target = group
+        cell = group.find_parent(["td", "th"])
+        if cell is not None and cell.get_text(" ", strip=True) == group.get_text(" ", strip=True):
+            tr = cell.find_parent("tr")
+            target = tr if tr is not None and len(tr.find_all(["td", "th"], recursive=False)) == 1 else cell
+        target.decompose()
+
+
+def _html_escape(text: str) -> str:
+    import html as _h
+
+    return _h.escape(text, quote=False)
+
+
+try:  # bs4 is optional; the web passes no-op without it.
+    from bs4 import BeautifulSoup, Comment, NavigableString, Tag
+except ImportError:  # pragma: no cover
+    BeautifulSoup = None  # type: ignore[assignment]
+
+
+def prepare_web_html(
+    html: str, *, site_host: Optional[str] = None, keep_site_links: bool = False
+) -> Tuple[str, Dict[str, int]]:
+    """Strip non-content web markup before conversion (see the section comment).
+
+    Returns ``(html, stats)``. Best-effort: on any failure (or without bs4) the
+    input is returned unchanged with empty stats.
+    """
+    stats: Dict[str, int] = {}
+    if BeautifulSoup is None:
+        return html, stats
+    try:
+        # Regex first: Word/Confluence exports leave conditional-comment debris
+        # (``[if gte mso 9]>`` ... ``<![endif]``) once comments are unwrapped, and
+        # html.parser reads a bare ``<![endif]`` as a marked section that swallows
+        # the following ``<style>`` -- whose CSS would then leak into the text.
+        html = re.sub(r"(?i)<!\[(?:if\b[^\]]*|endif)\]>?|\[if\s[^\]]*\]>", "", html)
+        html, n_chrome = re.subn(
+            r"(?is)<(script|style|noscript)\b[^>]*>.*?</\1\s*>", " ", html
+        )
+        soup = BeautifulSoup(html, "html.parser")
+        for el in soup.find_all(_WEB_CHROME_TAGS):
+            if not el.decomposed:
+                el.decompose()
+                n_chrome += 1
+        base = str(soup)
+
+        def words(markup: str) -> int:
+            return len(re.findall(r"\w+", _strip_html(markup)))
+
+        before, n_named = words(base), 0
+        for el in soup.find_all(True):
+            if el.decomposed or el.name in ("html", "body"):
+                continue
+            names = {(el.get("id") or "").lower()} | {
+                c.lower() for c in (el.get("class") or [])
+            }
+            if names & _WEB_CHROME_NAMES:
+                el.decompose()
+                n_named += 1
+        if n_named and before and words(str(soup)) < before * (1 - _WEB_PREP_MAX_LOSS):
+            soup = BeautifulSoup(base, "html.parser")  # heuristic misfired: undo
+            stats["chrome_heuristic_skipped"] = 1
+            n_named = 0
+        stats["chrome_regions_removed"] = n_chrome + n_named
+        _ssllabs_profile(soup, stats)
+        _collapse_tab_panels(soup, stats)
+        n_ui = 0
+        for el in soup.find_all(["button", "p", "span", "a", "div"]):
+            if el.decomposed:
+                continue
+            if el.name == "button" or _WEB_UI_TEXT_RE.match(el.get_text(" ", strip=True)):
+                el.decompose()
+                n_ui += 1
+        stats["ui_elements_removed"] = n_ui
+        block_names = ["p", "div", "table", "ul", "ol", "pre", "blockquote", "dl",
+                       "h1", "h2", "h3", "h4", "h5", "h6", "section", "article", "form"]
+        for div in reversed(soup.find_all("div")):
+            if div.find_parent(["td", "th", "pre"]) is not None:
+                continue
+            if div.find(block_names) is None and div.get_text(strip=True):
+                div.name = "p"
+        n_links = 0
+        if not keep_site_links:
+            for a in soup.find_all("a"):
+                if _is_site_link(a.get("href", ""), site_host):
+                    a.unwrap()
+                    n_links += 1
+        stats["site_links_unwrapped"] = n_links
+        return str(soup), stats
+    except Exception:  # pragma: no cover - pre-clean must never break a run
+        return html, {}
+
+
+# --- table flattening ------------------------------------------------------- #
+
+_MD_INLINE_ESC_RE = re.compile(r"([\\`*]|<(?=[A-Za-z!/?]))")
+
+
+def _md_text(s: str, in_cell: bool) -> str:
+    s = _MD_INLINE_ESC_RE.sub(r"\\\1", s)
+    return s.replace("|", "\\|") if in_cell else s
+
+
+_BLOCK_TAGS = frozenset(
+    {"p", "div", "li", "ul", "ol", "tr", "h1", "h2", "h3", "h4", "h5", "h6",
+     "pre", "blockquote", "dl", "dt", "dd", "center", "section", "article"}
+)
+_BR = "\x00"
+
+
+def _md_inline(node, in_cell: bool) -> str:
+    """Render a cell's content as inline Markdown; ``_BR`` marks line breaks."""
+    out: List[str] = []
+    for child in node.children:
+        if isinstance(child, Comment):
+            continue
+        if isinstance(child, NavigableString):
+            out.append(_md_text(re.sub(r"\s+", " ", str(child)), in_cell))
+            continue
+        if not isinstance(child, Tag):
+            continue
+        name = child.name
+        if name in ("script", "style", "button", "input", "select", "noscript"):
+            continue
+        if name == "br":
+            out.append(_BR)
+            continue
+        if name == "img":
+            src = child.get("src") or ""
+            if src and not src.startswith("data:"):
+                out.append("![%s](%s)" % ((child.get("alt") or "").replace("]", ")"), src))
+            continue
+        inner = _md_inline(child, in_cell)
+        if name in ("code", "tt", "kbd", "samp"):
+            txt = re.sub(r"\s+", " ", child.get_text()).strip()
+            out.append("`%s`" % txt.replace("`", "'") if txt else "")
+        elif name in ("strong", "b", "em", "i"):
+            mark = "**" if name in ("strong", "b") else "*"
+            parts = [p.strip() for p in inner.split(_BR)]
+            if not any(parts):
+                out.append(_BR * inner.count(_BR) or (" " if inner else ""))
+            else:
+                lead = " " if inner[:1] == " " else ""
+                trail = " " if inner[-1:] == " " else ""
+                out.append(lead + _BR.join(mark + p + mark if p else "" for p in parts) + trail)
+        elif name == "sup":
+            core = inner.strip()
+            out.append("(%s)" % core if re.fullmatch(r"[\w*†‡§]{1,4}", core) else "^" + core)
+        elif name == "a":
+            href = (child.get("href") or "").strip()
+            core = inner.strip()
+            if href and core:
+                out.append("[%s](%s)" % (core.replace("]", "\\]"), href.replace(")", "%29").replace(" ", "%20")))
+            else:
+                out.append(inner)
+        elif name in ("abbr", "acronym") and child.get("title"):
+            out.append("%s (%s)" % (inner, _md_text(child["title"].strip(), in_cell)))
+        elif name in _BLOCK_TAGS:
+            out.append(_BR + inner + _BR)
+        else:
+            out.append(inner)
+    return "".join(out)
+
+
+def _cell_lines(cell, in_cell: bool) -> List[str]:
+    text = _md_inline(cell, in_cell)
+    lines = [re.sub(r" {2,}", " ", ln).strip() for ln in text.split(_BR)]
+    lines = [ln for ln in lines if ln]
+    title = re.sub(r"\s+", " ", (cell.get("title") or "")).strip()
+    if title and lines:
+        plain = re.sub(r"\s+", " ", cell.get_text(" ")).lower()
+        if title.lower() not in plain:
+            lines[0] += " (%s)" % _md_text(title, in_cell)
+    return lines
+
+
+def _table_rows(table) -> List[Tuple[Any, List[Any]]]:
+    """``[(tr, [cells])]`` for this table's own rows, thead/tbody/tfoot in order."""
+    rows = []
+    for tr in table.find_all("tr"):
+        if tr.find_parent("table") is not table:
+            continue
+        cells = [c for c in tr.find_all(["td", "th"], recursive=False)]
+        rows.append((tr, cells))
+    return rows
+
+
+def _span(cell, attr: str) -> int:
+    try:
+        return max(1, int(str(cell.get(attr, "1")).strip() or "1"))
+    except ValueError:
+        return 1
+
+
+def _render_table_md(table) -> Optional[str]:
+    """Render one data table as Markdown, or ``None`` to leave it to pandoc."""
+    if table.find("table") is not None:
+        return None  # nested tables: leave for pandoc / layout pass
+    raw = _table_rows(table)
+    if not raw:
+        return ""
+    ncols = max((sum(_span(c, "colspan") for c in cells) for _, cells in raw), default=0)
+    if ncols == 0:
+        return ""
+    # Expand rowspans into a grid of (cell, is_origin) slots. A cell that spans
+    # every remaining row of the table is a hoisted label (row counter): emitted
+    # once, not repeated into each row.
+    grid: List[List[Optional[Any]]] = []
+    pending: Dict[int, List[Any]] = {}  # col -> [cell (repeated) or None, rows left]
+    hoisted: List[Any] = []
+    n_rows = len(raw)
+    for ri, (tr, cells) in enumerate(raw):
+        row: List[Optional[Any]] = []
+        col = 0
+        it = iter(cells)
+        while True:
+            if col in pending:
+                slot = pending[col]
+                row.append(slot[0])
+                slot[1] -= 1
+                if slot[1] <= 0:
+                    del pending[col]
+                col += 1
+                continue
+            cell = next(it, None)
+            if cell is None:
+                break
+            cs, rs = _span(cell, "colspan"), _span(cell, "rowspan")
+            if rs > 1 and ri + rs >= n_rows and rs >= 3:
+                hoisted.append(cell)
+                continue
+            for k in range(cs):
+                row.append(cell if k == 0 else None)
+                if rs > 1:
+                    pending[col + k] = [cell if k == 0 else None, rs - 1]
+            col += cs
+        grid.append(row)
+
+    out: List[str] = []
+    title_text = " ".join(table.find("thead").get_text(" ").split()) if table.find("thead") else ""
+    for cell in hoisted:
+        txt = " ".join(_cell_lines(cell, False))
+        if txt and txt.replace("*", "") not in title_text:
+            out.append("**%s**" % txt.replace("*", ""))
+
+    def is_full_width(ri: int) -> bool:
+        tr, cells = raw[ri]
+        real = [c for c in grid[ri] if c is not None]
+        nonempty = [c for c in real if c.get_text(strip=True) or c.find("img")]
+        if len(nonempty) != 1:
+            return False
+        if ncols == 1:  # single-column table: only header cells are headings
+            return nonempty[0].name == "th" or tr.find_parent("thead") is not None
+        return _span(nonempty[0], "colspan") >= max(2, ncols - 1) or len(real) == 1
+
+    segment: List[int] = []
+    first_heading = [True]
+
+    def flush():
+        if segment:
+            out.append(_render_segment([grid[i] for i in segment], [raw[i][0] for i in segment]))
+            segment.clear()
+
+    for ri in range(len(grid)):
+        cells = [c for c in grid[ri] if c is not None]
+        if not any(c.get_text(strip=True) or c.find("img") for c in cells):
+            continue  # empty spacer row
+        if is_full_width(ri):
+            flush()
+            cell = next(c for c in cells if c.get_text(strip=True) or c.find("img"))
+            lines = _cell_lines(cell, False)
+            text = " ".join(lines)
+            is_head = cell.name == "th" or raw[ri][0].find_parent("thead") is not None
+            limit = _WEB_HEADING_MAX if is_head else _WEB_KV_LABEL_MAX
+            if len(text) <= limit and not text.endswith(".") and len(lines) == 1:
+                level = "###" if first_heading[0] else "####"
+                out.append("%s %s" % (level, text.replace("**", "")))
+                first_heading[0] = False
+            else:
+                out.append("\n".join(lines))
+            continue
+        segment.append(ri)
+    flush()
+    return "\n\n".join(b for b in out if b.strip())
+
+
+def _render_segment(rows: List[List[Optional[Any]]], trs: List[Any]) -> str:
+    """Rows between section headings -> a label/value list or a pipe table."""
+    width = max(len(r) for r in rows)
+    rows = [r + [None] * (width - len(r)) for r in rows]
+    # Drop columns that are empty in every row of the segment.
+    keep = [
+        j for j in range(width)
+        if any(r[j] is not None and (r[j].get_text(strip=True) or r[j].find("img")) for r in rows)
+    ]
+    rows = [[r[j] for j in keep] for r in rows]
+    header = None
+    if rows and all(c is not None and c.name == "th" for c in rows[0]) and len(rows) > 1:
+        header, rows = rows[0], rows[1:]
+    n = len(keep)
+
+    def lines(c, in_cell):
+        return _cell_lines(c, in_cell) if c is not None else []
+
+    if n == 2 and header is None and all(
+        len(" ".join(lines(r[0], False))) <= _WEB_KV_LABEL_MAX for r in rows
+    ):
+        items = []
+        for r in rows:
+            label = " ".join(lines(r[0], False)).replace("**", "").rstrip(":").strip()
+            val = lines(r[1], False)
+            if not label:
+                items.append("- " + "; ".join(val))
+                continue
+            head = "- **%s:**" % label
+            if not val:
+                items.append(head)
+            elif len(val) == 1:
+                items.append("%s %s" % (head, val[0]))
+            else:
+                items.append("%s %s\n%s" % (head, val[0], "\n".join("  - " + v for v in val[1:])))
+        return "\n".join(items)
+    if n == 1:
+        return "\n".join("- " + "<br>".join(lines(r[0], False)) for r in rows if lines(r[0], False))
+
+    def row_md(cells):
+        return "| " + " | ".join("<br>".join(lines(c, True)) for c in cells) + " |"
+
+    head = row_md(header) if header is not None else "|" + "  |" * n
+    return "\n".join([head, "|" + "---|" * n] + [row_md(r) for r in rows])
+
+
+def flatten_web_tables(html: str) -> Tuple[str, Dict[str, str], Dict[str, int]]:
+    """Replace each top-level data table with a placeholder paragraph and return
+    ``(html, {token: markdown}, stats)``. See :func:`restore_web_blocks`."""
+    stats = {"tables_flattened": 0, "tables_left_html": 0}
+    blocks: Dict[str, str] = {}
+    if BeautifulSoup is None:
+        return html, blocks, stats
+    try:
+        soup = BeautifulSoup(html, "html.parser")
+        for table in soup.find_all("table"):
+            if table.decomposed or table.find_parent("table") is not None:
+                continue
+            md = _render_table_md(table)
+            if md is None:
+                stats["tables_left_html"] += 1
+                continue
+            token = _WEB_BLOCK_TOKEN % len(blocks)
+            blocks[token] = md
+            p = soup.new_tag("p")
+            p.string = token
+            table.replace_with(p)
+            stats["tables_flattened"] += 1
+        return str(soup), blocks, stats
+    except Exception:  # pragma: no cover - must never break a run
+        return html, {}, {"tables_flattened": 0, "tables_left_html": 0}
+
+
+def restore_web_blocks(markdown: str, blocks: Dict[str, str]) -> str:
+    """Swap :func:`flatten_web_tables` placeholders in pandoc output for the
+    rendered Markdown (indented to match, e.g. inside a list item)."""
+    if not blocks:
+        return markdown
+
+    def repl(m: "re.Match") -> str:
+        prefix, token = m.group(1), m.group(2)
+        md = blocks.get(token)
+        if md is None:
+            return m.group(0)
+        # First line keeps the prefix (indent, quote, or list marker); the rest
+        # are indented to the item's content column.
+        cont = re.sub(r"[^\s>]", " ", prefix)
+        lines = md.split("\n")
+        return "\n".join(
+            [prefix + lines[0]] + [cont + ln if ln else cont.rstrip() for ln in lines[1:]]
+        )
+
+    return _WEB_BLOCK_RE.sub(repl, markdown)
+
+
 def _strip_html(html: str) -> str:
     """Crude HTML -> plain text for the fidelity comparison (no deps)."""
     import html as _h
@@ -2371,15 +2984,19 @@ def convert_word(
     visual_cfg: Optional[VisualConfig] = None,
     clean: bool = True,
     strip_patterns: Optional[List[str]] = None,
+    keep_site_links: bool = False,
 ) -> WordConversion:
     """Convert a Word-family document: OOXML ``.docx``, Confluence MHTML, or a
     bare single-file ``html`` page (a Jira/Confluence "Save as Word" export,
     often misnamed ``.doc``).
 
-    When ``clean`` (default), MHTML/HTML output is de-chromed via
-    :func:`clean_html_markdown` (visible-text-lossless) and ``.docx`` output gets
-    the :func:`clean_safe_subset` (whitespace + ``--strip-line``). ``--no-clean``
-    yields the raw pandoc conversion.
+    When ``clean`` (default), MHTML/HTML input is made token-friendly
+    (:func:`prepare_web_html`: page chrome, duplicate tab panels and same-site
+    link URLs dropped — ``keep_site_links`` keeps the URLs;
+    :func:`flatten_web_tables`: data tables rendered as Markdown) and the output
+    is de-chromed via :func:`clean_html_markdown` (visible-text-lossless);
+    ``.docx`` output gets the :func:`clean_safe_subset` (whitespace +
+    ``--strip-line``). ``--no-clean`` yields the raw pandoc conversion.
     """
     cfg = visual_cfg or VisualConfig()
     slug = dest.stem
@@ -2387,15 +3004,48 @@ def convert_word(
     rel_base = "%s/figures" % slug
     dest.parent.mkdir(parents=True, exist_ok=True)
 
+    web_stats: Dict[str, int] = {}
+
+    def _web_pre(html: str, base_url: Optional[str]) -> str:
+        if not clean:
+            return html
+        from urllib.parse import urlsplit
+
+        host = urlsplit(base_url).netloc if base_url else None
+        html, st = prepare_web_html(html, site_host=host, keep_site_links=keep_site_links)
+        web_stats.update(st)
+        return html
+
+    def _web_md(html: str) -> str:
+        blocks: Dict[str, str] = {}
+        if clean:
+            html, blocks, st = flatten_web_tables(html)
+            web_stats.update(st)
+        return restore_web_blocks(html_to_markdown(html, have_pandoc), blocks)
+
+    def _web_clean(markdown: str) -> Tuple[str, Dict[str, object]]:
+        if not clean:
+            return markdown, {}
+        markdown, cleaning = clean_html_markdown(markdown, strip_patterns=strip_patterns)
+        cleaning.update(web_stats)
+        return markdown, cleaning
+
     if fmt == "mhtml":
         html, parts = extract_mhtml(src)
         html = _unwrap_html_comments(html)
+        html = _web_pre(html, mhtml_base_url(src))
         ref_plaintext = _strip_html(_strip_noncontent_regions(html))
         key_to_meta: Dict[str, Tuple[str, str]] = {}
         n = 0
         if cfg.enabled and cfg.extract_images:
+            # Only parts an <img> in the (de-chromed) page still references:
+            # unreferenced parts (CSS sprites, removed logo/chrome) would be
+            # orphan figure files with no link from the Markdown.
+            srcs = re.findall(r"""<img\b[^>]*?(?<![\w-])src\s*=\s*["']?([^"'> ]+)""", html, re.I)
             idx = 0
             for key, data in parts:
+                if not any(_resolve_img_src(sv, {key: key}) for sv in srcs):
+                    continue
                 ifmt = _sniff_image(data)
                 if ifmt is None or ifmt in ("emf", "wmf"):
                     continue  # unknown or unrenderable vector -> skip
@@ -2410,10 +3060,7 @@ def convert_word(
                 n += 1
         html = _rewrite_img_srcs(html, key_to_meta)
         html = simplify_export_html(html)
-        markdown = html_to_markdown(html, have_pandoc)
-        cleaning: Dict[str, object] = {}
-        if clean:
-            markdown, cleaning = clean_html_markdown(markdown, strip_patterns=strip_patterns)
+        markdown, cleaning = _web_clean(_web_md(html))
         dest.write_text(markdown, encoding="utf-8")
         return WordConversion(
             markdown=markdown, images=n, ref_plaintext=ref_plaintext, cleaning=cleaning
@@ -2425,15 +3072,13 @@ def convert_word(
         # extract inline ``data:`` figures, convert via pandoc, then de-chrome.
         html = src.read_text(encoding="utf-8", errors="replace")
         html = _unwrap_html_comments(html)
+        html = _web_pre(html, html_base_url(html))
         ref_plaintext = _strip_html(_strip_noncontent_regions(html))
         n = 0
         if cfg.enabled and cfg.extract_images:
             html, n = _extract_data_uri_images(html, fig_dir, slug, rel_base, src.stem)
         html = simplify_export_html(html)
-        markdown = html_to_markdown(html, have_pandoc)
-        cleaning = {}
-        if clean:
-            markdown, cleaning = clean_html_markdown(markdown, strip_patterns=strip_patterns)
+        markdown, cleaning = _web_clean(_web_md(html))
         dest.write_text(markdown, encoding="utf-8")
         return WordConversion(
             markdown=markdown, images=n, ref_plaintext=ref_plaintext, cleaning=cleaning
@@ -4441,6 +5086,7 @@ def process_file(
     large_doc_pages: int = DEFAULT_LARGE_DOC_PAGES,
     clean: bool = True,
     strip_patterns: Optional[List[str]] = None,
+    keep_site_links: bool = False,
     used_llm: bool = False,
     rag_metadata: bool = True,
     source_abspath: bool = False,
@@ -4542,7 +5188,7 @@ def process_file(
             record.converter = {"mhtml": "mhtml", "html": "html"}.get(fmt, "pandoc(docx)")
             wc = convert_word(
                 src, dest, fmt, have_pandoc=bool(deps.get("pandoc")), visual_cfg=visual_cfg,
-                clean=clean, strip_patterns=strip_patterns,
+                clean=clean, strip_patterns=strip_patterns, keep_site_links=keep_site_links,
             )
             markdown = wc.markdown
             original_plaintext = wc.ref_plaintext
@@ -4944,6 +5590,7 @@ def run_batch(
     large_doc_pages: int = DEFAULT_LARGE_DOC_PAGES,
     clean: bool = True,
     strip_patterns: Optional[List[str]] = None,
+    keep_site_links: bool = False,
     used_llm: bool = False,
     rag_metadata: bool = True,
     source_abspath: bool = False,
@@ -4998,6 +5645,7 @@ def run_batch(
         large_doc_pages=large_doc_pages,
         clean=clean,
         strip_patterns=strip_patterns,
+        keep_site_links=keep_site_links,
         used_llm=used_llm,
         rag_metadata=rag_metadata,
         source_abspath=source_abspath,
@@ -5092,9 +5740,17 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         "--no-clean", action="store_true",
         help="Disable the default Markdown cleanup. By default doc2md cleans per "
         "format — PDF: safe page-number/date furniture, empty duplicate tables, "
-        "line-wrap token-split repair; MHTML: single-page-app chrome (data-URI "
-        "icons, div/span scaffolding); docx/web: whitespace + --strip-line — each "
+        "line-wrap token-split repair; MHTML/HTML: page chrome, duplicate tab "
+        "panels and same-site link URLs dropped, data tables rendered as "
+        "Markdown, SPA chrome (data-URI icons, div/span scaffolding); docx/web: whitespace + --strip-line — each "
         "verified lossless (falls back to raw if not). Use this for raw output.",
+    )
+    parser.add_argument(
+        "--keep-site-links", action="store_true",
+        help="MHTML/HTML: keep the URLs of links that point back into the page's "
+        "own site (navigation, client/detail pages, downloads). By default those "
+        "are reduced to their link text to save tokens; links to other sites are "
+        "always kept.",
     )
     parser.add_argument(
         "--strip-line", action="append", metavar="REGEX", default=None,
@@ -5317,6 +5973,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         large_doc_pages=args.large_doc_pages,
         clean=not args.no_clean,
         strip_patterns=args.strip_line,
+        keep_site_links=args.keep_site_links,
         used_llm=used_llm,
         rag_metadata=not args.no_rag_metadata,
         source_abspath=args.source_abspath,
