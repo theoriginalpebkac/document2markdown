@@ -4,7 +4,7 @@ A Jira/Confluence "Save as Word" export is frequently a plain HTML page named
 ``.doc`` (or ``.htm``). Because doc2md classifies by *content* and not by
 extension, :func:`doc2md.detect_format` must sniff such a file as ``html`` and
 route it to the de-chroming Word/HTML path — rather than falling through to
-``unsupported`` (the bug that left ``WEBGESC-314.doc`` "unrecognized content").
+``unsupported`` (the bug that left a Jira ``.doc`` export as "unrecognized content").
 
 All fixtures here are synthetic. The data-URI image fixtures are valid PNG
 *headers* padded to a target size: the unit under test only reads the magic
@@ -46,7 +46,7 @@ ICON_PNG = _png(16, 16, 500)
 
 
 def test_bare_html_named_doc_is_html(tmp_path):
-    f = tmp_path / "WEBGESC-314.doc"
+    f = tmp_path / "PROJ-123.doc"
     f.write_text("<!DOCTYPE html>\n<html><head><title>x</title></head>"
                  "<body><h1>Hi</h1></body></html>")
     assert doc2md.detect_format(f) == "html"
