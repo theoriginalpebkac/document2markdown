@@ -136,6 +136,12 @@ export of a given document:
     the round-trippable form), so fidelity is verified at the value level instead
     — every source leaf must appear in the output. XML only; the `.rag.txt` is
     ingested directly by tools like NotebookLM.
+  - `--yaml` / `--rag` accept **multi-root XML fragments** (a snippet with several
+    top-level elements, as often pasted from a larger config): the top-level
+    elements become the top level of the YAML / the RAG paths. Otherwise-malformed
+    XML still falls back to lossless verbatim Markdown, but **loudly** — a
+    `[warn]` line is printed and the file fails validation, since the requested
+    output wasn't produced.
 
 ### Provenance metadata for RAG
 

@@ -95,7 +95,7 @@ except ImportError:  # pragma: no cover - exercised only where PyMuPDF is absent
 # Configuration / defaults
 # --------------------------------------------------------------------------- #
 
-__version__ = "0.16.0"
+__version__ = "0.17.0"
 
 # Resolved once and cached. ``None`` when git or the repo is unavailable.
 _GIT_COMMIT_UNSET = object()
@@ -3571,6 +3571,35 @@ def _xml_to_ir(xml: str) -> _IRNode:
     return sentinel.children[0][1]
 
 
+# Synthetic root wrapped around a multi-root XML *fragment* (several top-level
+# elements, e.g. a config snippet holding two sibling ``<match:tier>`` blocks).
+# It is never emitted: the YAML projects its children as the top level and the
+# RAG index flattens them as top-level paths.
+_XML_FRAGMENT_TAG = "_doc2md_fragment"
+
+
+def _xml_as_document(xml: str) -> str:
+    """Return ``xml`` unchanged if it is a well-formed single-root document; if it
+    is a multi-root *fragment* (expat: "junk after document element"), wrap its
+    body in a synthetic :data:`_XML_FRAGMENT_TAG` root (after any leading XML
+    declaration) so it parses. Any other malformation still propagates
+    ``expat.ExpatError`` so callers fall back to lossless Markdown.
+    """
+    from xml.parsers import expat
+
+    try:
+        expat.ParserCreate().Parse(xml, True)
+        return xml
+    except expat.ExpatError as exc:
+        if exc.code != expat.errors.codes[expat.errors.XML_ERROR_JUNK_AFTER_DOC_ELEMENT]:
+            raise
+    m = re.match(r"\s*<\?xml\b[^>]*\?>", xml)
+    head, body = (xml[:m.end()], xml[m.end():]) if m else ("", xml)
+    wrapped = "%s<%s>%s</%s>" % (head, _XML_FRAGMENT_TAG, body, _XML_FRAGMENT_TAG)
+    expat.ParserCreate().Parse(wrapped, True)  # still malformed -> propagate
+    return wrapped
+
+
 def _is_interleaved(tags: List[str]) -> bool:
     """True when a tag reappears in ``tags`` after a *different* tag intervened.
 
@@ -3643,11 +3672,17 @@ def _ir_to_yaml(node: _IRNode) -> Any:
     return d
 
 
-def _xml_to_yaml_obj(xml: str) -> Dict[str, Any]:
+def _xml_to_yaml_obj(xml: str) -> Any:
     """The full-document YAML object: ``{root_tag: <projection>}`` (see
     :func:`_ir_to_yaml`). Mirrors ``xmltodict.parse``'s top-level shape so the two
-    are directly comparable for non-interleaved input."""
-    root = _xml_to_ir(xml)
+    are directly comparable for non-interleaved input.
+
+    A multi-root fragment (see :func:`_xml_as_document`) projects its synthetic
+    root's *children* as the top level — ``{tag: ...}`` (a list for repeated
+    top-level tags), or an ordered sequence if the top-level tags interleave."""
+    root = _xml_to_ir(_xml_as_document(xml))
+    if root.tag == _XML_FRAGMENT_TAG:
+        return _ir_to_yaml(root)
     return {root.tag: _ir_to_yaml(root)}
 
 
@@ -3946,13 +3981,16 @@ def xml_to_rag(raw: str) -> str:
             "install them with:  pip install -r requirements.txt"
         ) from exc
 
-    pre = _xml_comments_to_elements(raw)
+    pre = _xml_as_document(_xml_comments_to_elements(raw))
     parsed = xmltodict.parse(pre)  # order-insensitive summary only
     root = _xml_to_ir(pre)
-    _, dsuf = _ir_discriminator(root)
-    rootseg = root.tag + ("(%s)" % dsuf if dsuf else "")
     leaves: List[str] = []
-    _rag_flatten(root, [rootseg], leaves)
+    if root.tag == _XML_FRAGMENT_TAG:
+        _rag_flatten(root, [], leaves)  # top-level elements become path roots
+    else:
+        _, dsuf = _ir_discriminator(root)
+        rootseg = root.tag + ("(%s)" % dsuf if dsuf else "")
+        _rag_flatten(root, [rootseg], leaves)
     return "".join([
         _rag_manifest(parsed),
         "\n\n" + _RAG_FLATTEN_HEADER + "\n\n",
@@ -3962,7 +4000,8 @@ def xml_to_rag(raw: str) -> str:
 
 
 def convert_xml(
-    src: Path, dest: Path, mode: str = "auto", yaml_index: bool = False
+    src: Path, dest: Path, mode: str = "auto", yaml_index: bool = False,
+    notes: Optional[List[str]] = None,
 ) -> Tuple[str, str, Path]:
     """Convert XML to Markdown, YAML, or a RAG index. ``mode`` is
     auto | verbatim | transform | yaml | rag.
@@ -3974,9 +4013,20 @@ def convert_xml(
     differs from the ``.md`` ``dest`` passed in, hence the returned path).
     ``yaml_index`` adds structural-path breadcrumbs to the YAML for RAG retrieval.
 
-    A ``yaml`` request on malformed XML falls back to lossless ``verbatim``
-    Markdown; a missing optional dependency is a hard error.
+    A multi-root XML fragment is accepted (see :func:`_xml_as_document`). A
+    ``yaml``/``rag`` request on otherwise malformed XML falls back to lossless
+    ``verbatim`` Markdown — loudly: a ``[warn]`` line is printed and the reason
+    appended to ``notes`` (the caller fails validation, since the requested
+    output was not produced). A missing optional dependency is a hard error.
     """
+
+    def _fallback(exc: Exception) -> str:
+        msg = "--%s requested but the XML is malformed (%s); wrote lossless " \
+              "verbatim Markdown instead" % (chosen, exc)
+        print("[warn] %s: %s" % (src.name, msg), file=sys.stderr)
+        if notes is not None:
+            notes.append(msg)
+        return "verbatim"
     import xml.parsers.expat
 
     raw = src.read_text(encoding="utf-8", errors="replace")
@@ -3984,8 +4034,8 @@ def convert_xml(
     if chosen == "yaml":
         try:
             content = xml_to_yaml(raw, index=yaml_index)
-        except xml.parsers.expat.ExpatError:
-            chosen = "verbatim"  # malformed XML -> lossless Markdown fallback
+        except xml.parsers.expat.ExpatError as exc:
+            chosen = _fallback(exc)  # malformed XML -> lossless Markdown fallback
         else:
             yaml_dest = dest.with_suffix(".yaml")
             yaml_dest.parent.mkdir(parents=True, exist_ok=True)
@@ -3994,8 +4044,8 @@ def convert_xml(
     if chosen == "rag":
         try:
             content = xml_to_rag(raw)
-        except xml.parsers.expat.ExpatError:
-            chosen = "verbatim"  # malformed XML -> lossless Markdown fallback
+        except xml.parsers.expat.ExpatError as exc:
+            chosen = _fallback(exc)  # malformed XML -> lossless Markdown fallback
         else:
             # Not YAML: a sibling ``.rag.txt`` (NotebookLM ingests .txt directly).
             rag_dest = dest.parent / (dest.stem + ".rag.txt")
@@ -4800,7 +4850,8 @@ def rag_fidelity_check(
     try:
         import xmltodict
 
-        expected = xmltodict.parse(_xml_comments_to_elements(source_xml))
+        expected = xmltodict.parse(
+            _xml_as_document(_xml_comments_to_elements(source_xml)))
     except Exception as exc:  # noqa: BLE001 - any failure means we can't vouch for it
         return False, "could not verify RAG fidelity: %s" % exc
     scalars: List[str] = []
@@ -5128,6 +5179,7 @@ def process_file(
         confidence: Optional[float] = None
         extraction_source: Optional[str] = None  # PDF: pdfmux path (see _extract_pdf_pages)
         output_format = "markdown"
+        xml_fallback: List[str] = []  # --yaml/--rag fell back to verbatim (why)
         source_xml: Optional[str] = None
         fm_quality: Optional[str] = None  # frontmatter: resolved quality tier (PDF)
         fm_page_count: Optional[int] = None  # frontmatter: page count (PDF)
@@ -5197,7 +5249,7 @@ def process_file(
             _report_cleaning(record)
         elif fmt == "xml":
             markdown, mode_used, dest = convert_xml(
-                src, dest, mode=xml_mode, yaml_index=yaml_index
+                src, dest, mode=xml_mode, yaml_index=yaml_index, notes=xml_fallback
             )
             record.converter = "xml-%s" % mode_used
             if xml_mode == "auto":
@@ -5334,6 +5386,10 @@ def process_file(
         record.fidelity_ok = result["fidelity_ok"]  # type: ignore[assignment]
         record.fidelity_reason = result["fidelity_reason"]  # type: ignore[assignment]
         record.passed = result["passed"]  # type: ignore[assignment]
+        if xml_fallback:  # the requested YAML/RAG output was never produced
+            record.fidelity_ok = False
+            record.fidelity_reason = xml_fallback[0]
+            record.passed = False
         record.status = "converted"
     except Exception as exc:  # noqa: BLE001 - record any failure, keep batch going
         record.status = "error"
